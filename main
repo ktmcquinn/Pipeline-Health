@@ -1,167 +1,195 @@
+%md
+i need code and instructions for a set of databricks notebooks that will monitor relevant pipeline health. 
+they will be related in a pipeline themselves. heres an idea but im open to others. again, i am open to something more efficient or beautiful or anything: 
+so far, this is what im working with as far as outline:
+one notebook is for jobs crawling (called jobs_crawler) - it will feed into a second notebook called pipeline_monitor notebook that will actually monitor the relevant pipelines. 
+that one will then feed into one of two different notebooks: one called visualization that will be full of great visualizations showing pipeline health. 
+the other notebook that pipeline monitor will feed into is a notebook called notification_sender that will alert a specific email or set of emails if a pipeline is failing 
+here are some other notes:
+1. i would like to be able to choose which pipelines i monitor (not ALL of the ones in our database)
+2. i would like to use databricks secrets to get the jobs info but let me know if there's a better way
+3. there should be a relevant .env file 
+4. for the visualizations i can either use the databricks built-in dashboard tool or matplotlib
 
-GET /api/2.1/jobs/runs/list
 
-GET /api/2.1/jobs/runs/get
+Perfect — this is an excellent architecture. What you’re describing is a modular Databricks pipeline health monitoring system, composed of linked notebooks. You’ll get:
+✅ Modular, maintainable design
+✅ Secure authentication via Databricks secrets
+✅ Configurable monitoring
+✅ Optional visualizations and notifications
 
-You can easily pull this data periodically with a notebook using your stored Databricks token in a secret (e.g. dbutils.secrets.get("scope", "token")).
+Let’s go step-by-step. I’ll give you code and clear setup instructions for each notebook, as well as folder structure and configuration details.
 
-Example:
+FOLDER STRUCTURE
 
+%py
+/pipeline_health_monitor/
+│
+├── .env
+├── README.md
+│
+├── notebooks/
+│   ├── jobs_crawler.py
+│   ├── pipeline_monitor.py
+│   ├── visualization.py
+│   └── notification_sender.py
+│
+└── utils/
+    ├── config_loader.py
+    └── email_utils.py
+
+1. .env file config
+
+DATABRICKS_INSTANCE=https://<your-instance>.cloud.databricks.com
+DATABRICKS_TOKEN={{secrets/databricks/token}}  # pulled via secrets.get
+PIPELINES_TO_MONITOR=123,456,789
+ALERT_EMAILS=ops-team@example.com,dev-lead@example.com
+MONITOR_LOOKBACK_HOURS=24
+
+
+2. Utility Functions
+
+import os
+from dotenv import load_dotenv
+
+def load_config():
+    load_dotenv()
+    return {
+        "instance": os.getenv("DATABRICKS_INSTANCE"),
+        "token": os.getenv("DATABRICKS_TOKEN"),
+        "pipelines_to_monitor": [
+            x.strip() for x in os.getenv("PIPELINES_TO_MONITOR", "").split(",")
+        ],
+        "alert_emails": [
+            x.strip() for x in os.getenv("ALERT_EMAILS", "").split(",")
+        ],
+        "lookback_hours": int(os.getenv("MONITOR_LOOKBACK_HOURS", "24")),
+    }
+
+3. jobs_crawler.py
+
+# Databricks notebook source
 import requests
 import pandas as pd
-import json
+from utils.config_loader import load_config
+from databricks import secrets
 
-token = dbutils.secrets.get("monitoring-scope", "databricks-token")
-workspace_url = "https://<your-workspace>.cloud.databricks.com"
+config = load_config()
 
+# Retrieve token securely
+token = dbutils.secrets.get(scope="databricks", key="token")
 headers = {"Authorization": f"Bearer {token}"}
-response = requests.get(f"{workspace_url}/api/2.1/jobs/runs/list", headers=headers)
-runs = response.json().get("runs", [])
 
-df = pd.DataFrame([{
-    "job_id": r["job_id"],
-    "run_id": r["run_id"],
-    "job_name": r.get("run_name"),
-    "state": r["state"]["result_state"],
-    "start_time": pd.to_datetime(r["start_time"], unit="ms"),
-    "end_time": pd.to_datetime(r["end_time"], unit="ms") if "end_time" in r else None,
-    "duration_min": (r["end_time"] - r["start_time"]) / 1000 / 60 if "end_time" in r else None,
-} for r in runs])
+# Get all jobs
+url = f"{config['instance']}/api/2.1/jobs/list"
+response = requests.get(url, headers=headers)
+jobs_data = response.json().get("jobs", [])
 
+jobs_df = pd.DataFrame(jobs_data)
 
-You can save this df to a Delta table (e.g., pipeline_health) that your dashboard will query:
+# Filter relevant pipelines
+selected_pipelines = [int(x) for x in config["pipelines_to_monitor"] if x]
+filtered_jobs_df = jobs_df[jobs_df["job_id"].isin(selected_pipelines)]
 
-df.write.format("delta").mode("append").saveAsTable("monitoring.pipeline_health")
+display(filtered_jobs_df)
 
+# Save as Delta for downstream notebooks
+filtered_jobs_df.to_parquet("/dbfs/tmp/filtered_jobs.parquet")
 
-
--- Success rate
-SELECT
-  job_name,
-  COUNT(*) AS total_runs,
-  SUM(CASE WHEN state = 'SUCCESS' THEN 1 ELSE 0 END) AS success_count,
-  ROUND(SUM(CASE WHEN state = 'SUCCESS' THEN 1 ELSE 0 END) / COUNT(*) * 100, 1) AS success_rate
-FROM monitoring.pipeline_health
-GROUP BY job_name
-ORDER BY success_rate ASC;
-
--- Average duration (mins)
-SELECT
-  job_name,
-  ROUND(AVG(duration_min), 2) AS avg_duration,
-  ROUND(MAX(duration_min), 2) AS max_duration,
-  ROUND(MIN(duration_min), 2) AS min_duration
-FROM monitoring.pipeline_health
-WHERE duration_min IS NOT NULL
-GROUP BY job_name
-ORDER BY avg_duration DESC;
-
-
-
-Most recent run status
-
-
-
-
+4. pipeline_monitor notebook
+# Databricks notebook source
 import requests
 import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
-from datetime import datetime
+from datetime import datetime, timedelta
+from utils.config_loader import load_config
 
-# ---- SETTINGS ----
-workspace_url = "https://<your-workspace>.cloud.databricks.com"  # change this
-token = dbutils.secrets.get("monitoring-scope", "databricks-token")
-
+config = load_config()
+token = dbutils.secrets.get(scope="databricks", key="token")
 headers = {"Authorization": f"Bearer {token}"}
 
-def get_recent_runs(limit=1000):
-    url = f"{workspace_url}/api/2.1/jobs/runs/list?limit={limit}"
-    r = requests.get(url, headers=headers)
-    r.raise_for_status()
-    runs = r.json().get("runs", [])
-    data = []
-    for run in runs:
-        start = run.get("start_time")
-        end = run.get("end_time")
-        duration_min = ((end - start) / 60000) if end and start else None
-        data.append({
-            "job_id": run.get("job_id"),
-            "run_id": run.get("run_id"),
-            "job_name": run.get("run_name"),
-            "state": run["state"]["life_cycle_state"],
-            "result_state": run["state"].get("result_state"),
-            "start_time": pd.to_datetime(start, unit='ms') if start else None,
-            "end_time": pd.to_datetime(end, unit='ms') if end else None,
-            "duration_min": duration_min
-        })
-    return pd.DataFrame(data)
+# Load job list from previous notebook
+jobs_df = pd.read_parquet("/dbfs/tmp/filtered_jobs.parquet")
 
-df = get_recent_runs(500)
-display(df.head())
+lookback_time = datetime.utcnow() - timedelta(hours=config["lookback_hours"])
 
+results = []
 
-df.write.format("delta").mode("append").saveAsTable("monitoring.pipeline_health")
+for _, job in jobs_df.iterrows():
+    job_id = job["job_id"]
+    runs_url = f"{config['instance']}/api/2.1/jobs/runs/list?job_id={job_id}&limit=20"
+    resp = requests.get(runs_url, headers=headers)
+    runs = resp.json().get("runs", [])
 
+    for r in runs:
+        start_time = datetime.utcfromtimestamp(r["start_time"] / 1000)
+        if start_time >= lookback_time:
+            results.append({
+                "job_id": job_id,
+                "job_name": job["settings"]["name"],
+                "state": r["state"]["life_cycle_state"],
+                "result_state": r["state"].get("result_state", "N/A"),
+                "duration_minutes": (r["end_time"] - r["start_time"]) / 60000 if r.get("end_time") else None,
+                "start_time": start_time
+            })
 
+monitor_df = pd.DataFrame(results)
+display(monitor_df)
 
-import requests
+monitor_df.to_parquet("/dbfs/tmp/pipeline_monitor.parquet")
+
+5. visualization notebook
+
+# Databricks notebook source
 import pandas as pd
 import matplotlib.pyplot as plt
-from datetime import datetime
 
-# ---- SETTINGS ----
-workspace_url = "https://<your-workspace>.cloud.databricks.com"  # change this
-token = dbutils.secrets.get("monitoring-scope", "databricks-token")
+monitor_df = pd.read_parquet("/dbfs/tmp/pipeline_monitor.parquet")
 
-headers = {"Authorization": f"Bearer {token}"}
+# Success/failure breakdown
+status_counts = monitor_df["result_state"].value_counts()
+plt.figure(figsize=(6, 6))
+plt.pie(status_counts, labels=status_counts.index, autopct="%1.1f%%", startangle=90)
+plt.title("Pipeline Success vs Failure")
+display(plt.show())
 
+# Average duration per pipeline
+avg_duration = monitor_df.groupby("job_name")["duration_minutes"].mean().sort_values()
+avg_duration.plot(kind="barh", figsize=(10, 6), title="Average Pipeline Duration (min)")
+plt.xlabel("Minutes")
+plt.tight_layout()
+display(plt.show())
 
-# pull pipeline metadata
-def get_recent_runs(limit=1000):
-    url = f"{workspace_url}/api/2.1/jobs/runs/list?limit={limit}"
-    r = requests.get(url, headers=headers)
-    r.raise_for_status()
-    runs = r.json().get("runs", [])
-    data = []
-    for run in runs:
-        start = run.get("start_time")
-        end = run.get("end_time")
-        duration_min = ((end - start) / 60000) if end and start else None
-        data.append({
-            "job_id": run.get("job_id"),
-            "run_id": run.get("run_id"),
-            "job_name": run.get("run_name"),
-            "state": run["state"]["life_cycle_state"],
-            "result_state": run["state"].get("result_state"),
-            "start_time": pd.to_datetime(start, unit='ms') if start else None,
-            "end_time": pd.to_datetime(end, unit='ms') if end else None,
-            "duration_min": duration_min
-        })
-    return pd.DataFrame(data)
+# Recent failure timeline
+failures = monitor_df[monitor_df["result_state"] == "FAILED"]
+if not failures.empty:
+    failures.plot(x="start_time", y="job_name", style="o", figsize=(10, 4), title="Recent Failures")
+    plt.tight_layout()
+    display(plt.show())
 
-df = get_recent_runs(500)
-display(df.head())
+6. notification sender
 
-# success rate by pipeline
+# Databricks notebook source
+import smtplib
+from email.mime.text import MIMEText
+from utils.config_loader import load_config
 
-summary = (
-    df.groupby("job_name")["result_state"]
-    .value_counts()
-    .unstack(fill_value=0)
-    .reset_index()
-)
+config = load_config()
+monitor_df = pd.read_parquet("/dbfs/tmp/pipeline_monitor.parquet")
+failed = monitor_df[monitor_df["result_state"] == "FAILED"]
 
-summary["total"] = summary.sum(axis=1)
-summary["success_rate"] = (summary.get("SUCCESS", 0) / summary["total"]) * 100
+if not failed.empty:
+    subject = f"🚨 Pipeline Failures Detected ({len(failed)} total)"
+    body = failed.to_markdown(index=False)
+    msg = MIMEText(body)
+    msg["Subject"] = subject
+    msg["From"] = "databricks-monitor@example.com"
+    msg["To"] = ", ".join(config["alert_emails"])
 
-plt.figure(figsize=(10, 6))
-plt.barh(summary["job_name"], summary["success_rate"], color="seagreen")
-plt.xlabel("Success Rate (%)")
-plt.ylabel("Pipeline")
-plt.title("✅ Success Rate by Pipeline")
-plt.gca().invert_yaxis()
-plt.grid(axis='x', linestyle='--', alpha=0.7)
-plt.show()
+    with smtplib.SMTP("smtp.example.com", 587) as server:
+        server.starttls()
+        server.login("your_email", dbutils.secrets.get(scope="databricks", key="email_password"))
+        server.send_message(msg)
 
-
+    print(f"Sent alert to {config['alert_emails']}")
+else:
+    print("No failures detected.")
