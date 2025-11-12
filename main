@@ -1,34 +1,3 @@
-🧭 Goal
-
-You want a Databricks dashboard that shows:
-
-✅ Pipeline success/failure rates
-
-⏱ Average/median runtime
-
-📅 Frequency and schedule adherence
-
-⚠️ Failures with timestamps and error messages
-
-…and that pulls data directly from your Databricks Jobs or Delta Live Tables pipelines, using secrets for authentication if needed.
-
-⚙️ Step 1. Capture Pipeline Run Metadata
-
-You need a consistent source of truth for:
-
-job name or pipeline name
-
-start time
-
-end time
-
-status (success/failure)
-
-error message (if any)
-
-Option 1. Use Databricks Jobs API
-
-If you’re running classic or Delta Live Table jobs, Databricks provides:
 
 GET /api/2.1/jobs/runs/list
 
@@ -65,11 +34,6 @@ You can save this df to a Delta table (e.g., pipeline_health) that your dashboar
 df.write.format("delta").mode("append").saveAsTable("monitoring.pipeline_health")
 
 
-💡 Schedule this notebook as a Databricks Job to refresh daily/hourly.
-
-🧮 Step 2. Build Summary Metrics
-
-Now, create simple SQL queries in a Databricks SQL notebook or SQL endpoint:
 
 -- Success rate
 SELECT
@@ -93,9 +57,6 @@ GROUP BY job_name
 ORDER BY avg_duration DESC;
 
 
-You can also track:
-
-Runs per day (COUNT(*) GROUP BY DATE(start_time))
 
 Most recent run status
 
@@ -143,90 +104,64 @@ display(df.head())
 df.write.format("delta").mode("append").saveAsTable("monitoring.pipeline_health")
 
 
+
+import requests
+import pandas as pd
+import matplotlib.pyplot as plt
+from datetime import datetime
+
+# ---- SETTINGS ----
+workspace_url = "https://<your-workspace>.cloud.databricks.com"  # change this
+token = dbutils.secrets.get("monitoring-scope", "databricks-token")
+
+headers = {"Authorization": f"Bearer {token}"}
+
+
+# pull pipeline metadata
+def get_recent_runs(limit=1000):
+    url = f"{workspace_url}/api/2.1/jobs/runs/list?limit={limit}"
+    r = requests.get(url, headers=headers)
+    r.raise_for_status()
+    runs = r.json().get("runs", [])
+    data = []
+    for run in runs:
+        start = run.get("start_time")
+        end = run.get("end_time")
+        duration_min = ((end - start) / 60000) if end and start else None
+        data.append({
+            "job_id": run.get("job_id"),
+            "run_id": run.get("run_id"),
+            "job_name": run.get("run_name"),
+            "state": run["state"]["life_cycle_state"],
+            "result_state": run["state"].get("result_state"),
+            "start_time": pd.to_datetime(start, unit='ms') if start else None,
+            "end_time": pd.to_datetime(end, unit='ms') if end else None,
+            "duration_min": duration_min
+        })
+    return pd.DataFrame(data)
+
+df = get_recent_runs(500)
+display(df.head())
+
+# success rate by pipeline
+
 summary = (
     df.groupby("job_name")["result_state"]
     .value_counts()
     .unstack(fill_value=0)
     .reset_index()
 )
-summary["success_rate"] = (
-    summary.get("SUCCESS", 0) / (summary.sum(axis=1))
-) * 100
 
-fig = px.bar(
-    summary,
-    x="job_name",
-    y="success_rate",
-    color="success_rate",
-    color_continuous_scale="RdYlGn",
-    title="Success Rate by Pipeline",
-)
-fig.update_layout(xaxis_title="Pipeline", yaxis_title="Success Rate (%)")
-fig.show()
+summary["total"] = summary.sum(axis=1)
+summary["success_rate"] = (summary.get("SUCCESS", 0) / summary["total"]) * 100
 
-
-runtime_stats = (
-    df[df["duration_min"].notnull()]
-    .groupby("job_name")["duration_min"]
-    .agg(["mean", "max", "min"])
-    .reset_index()
-)
-
-fig = px.bar(
-    runtime_stats,
-    x="job_name",
-    y="mean",
-    title="Average Runtime (minutes)",
-    color="mean",
-    color_continuous_scale="Blues",
-)
-fig.update_layout(xaxis_title="Pipeline", yaxis_title="Avg Runtime (min)")
-fig.show()
-
-
-recent = df.sort_values("start_time", ascending=False).head(50)
-
-fig = px.scatter(
-    recent,
-    x="start_time",
-    y="job_name",
-    color="result_state",
-    symbol="result_state",
-    title="Recent Pipeline Runs",
-)
-fig.update_layout(xaxis_title="Start Time", yaxis_title="Pipeline")
-fig.show()
-
-df["date"] = df["start_time"].dt.date
-fail_trend = (
-    df.groupby("date")["result_state"]
-    .apply(lambda x: (x == "FAILED").sum())
-    .reset_index(name="failures")
-)
-
-fig = px.line(
-    fail_trend,
-    x="date",
-    y="failures",
-    title="Daily Failure Trend",
-    markers=True
-)
-fig.update_layout(xaxis_title="Date", yaxis_title="Failure Count")
-fig.show()
-
-
-# 🧩 Pipeline Health Dashboard
-
-### ✅ Success Rate by Pipeline
-(display chart)
-
-### ⏱ Runtime Distribution
-(display chart)
-
-### ⚠️ Failures Over Time
-(display chart)
-
-### 🕒 Recent Runs
-(display chart)
+plt.figure(figsize=(10, 6))
+plt.barh(summary["job_name"], summary["success_rate"], color="seagreen")
+plt.xlabel("Success Rate (%)")
+plt.ylabel("Pipeline")
+plt.title("✅ Success Rate by Pipeline")
+plt.gca().invert_yaxis()
+plt.grid(axis='x', linestyle='--', alpha=0.7)
+plt.show()
 
 
